@@ -1,4 +1,5 @@
 """GHL Agency Assistant: an MCP server that answers agency questions about a GoHighLevel account."""
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,19 +15,23 @@ load_dotenv(Path(__file__).with_name(".env"))
 API = "https://services.leadconnectorhq.com"
 LOCATION_ID = os.environ["GHL_LOCATION_ID"]
 TZ = ZoneInfo(os.environ.get("GHL_TIMEZONE", "America/Chicago"))
+READ_ONLY = os.environ.get("READ_ONLY", "false").lower() == "true"
+LOG_FILE = Path(__file__).with_name("actions.log")
 
 mcp = MCPServer("GHL Agency Assistant")
 
 
-def ghl(path: str, version: str = "2021-07-28", **params) -> dict:
-    """GET a GoHighLevel API path and return the JSON. Raises a clear error on failure."""
-    response = httpx.get(
+def ghl(path: str, version: str = "2021-07-28", body: dict | None = None, **params) -> dict:
+    """Call a GoHighLevel API path (GET, or POST when body is given) and return the JSON."""
+    response = httpx.request(
+        "POST" if body is not None else "GET",
         API + path,
         params=params,
+        json=body,
         headers={"Authorization": f"Bearer {os.environ['GHL_TOKEN']}", "Version": version},
         timeout=30,
     )
-    if response.status_code != 200:
+    if response.status_code not in (200, 201):
         raise RuntimeError(f"GoHighLevel error {response.status_code} on {path}: {response.text[:200]}")
     return response.json()
 
@@ -60,6 +65,19 @@ def stage_names() -> dict[str, tuple[str, str]]:
     return names
 
 
+def log_action(action: str, details: dict) -> None:
+    """Append one line per change to actions.log, so every write can be audited."""
+    entry = {"time": datetime.now(TZ).isoformat(timespec="seconds"), "action": action, **details}
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def stale_opportunities(days: int) -> list[dict]:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    stale = [o for o in open_opportunities() if parse_time(o["updatedAt"]) < cutoff]
+    return sorted(stale, key=lambda o: o["updatedAt"])
+
+
 @mcp.tool()
 def ping() -> str:
     """Check that the GHL Agency Assistant is running."""
@@ -76,12 +94,10 @@ def check_ghl_connection() -> str:
 @mcp.tool()
 def stale_leads(days: int = 7) -> str:
     """List open opportunities with no update in the last `days` days, oldest first."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     stages = stage_names()
-    stale = [o for o in open_opportunities() if parse_time(o["updatedAt"]) < cutoff]
+    stale = stale_opportunities(days)
     if not stale:
         return f"No stale leads. Every open opportunity was updated in the last {days} days."
-    stale.sort(key=lambda o: o["updatedAt"])
     lines = [f"{len(stale)} open opportunities have not been updated in {days}+ days:"]
     for o in stale[:50]:
         idle = (datetime.now(timezone.utc) - parse_time(o["updatedAt"])).days
@@ -171,6 +187,54 @@ def todays_appointments() -> str:
     for when, cal_name, e in events:
         lines.append(f"- {when.astimezone(TZ):%I:%M %p} | {e.get('title') or 'No title'} | {cal_name} | {e.get('appointmentStatus', '')}")
     return "\n".join(lines)
+
+
+@mcp.tool()
+def create_follow_up_tasks(days: int = 7, confirm: bool = False) -> str:
+    """Create a follow-up task (due tomorrow) on each stale lead's contact.
+    First call with confirm=false to get a preview. Only call with confirm=true after the user approves the preview."""
+    stale = [o for o in stale_opportunities(days) if (o.get("contact") or {}).get("id")][:25]
+    # ponytail: max 25 tasks per run, so one mistake can't flood the account
+    if not stale:
+        return f"No stale leads older than {days} days, so no tasks to create."
+    names = [o.get("name") or o["contact"].get("name", "No name") for o in stale]
+    if not confirm:
+        return (f"PREVIEW ONLY, nothing created. This would create {len(stale)} follow-up tasks due tomorrow:\n- "
+                + "\n- ".join(names) + "\nAsk the user to approve, then call again with confirm=true.")
+    if READ_ONLY:
+        return "READ_ONLY mode is on, so no tasks were created. Set READ_ONLY=false in .env to allow changes."
+    due = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    done = []
+    for o, name in zip(stale, names):
+        idle = (datetime.now(timezone.utc) - parse_time(o["updatedAt"])).days
+        task = ghl(f"/contacts/{o['contact']['id']}/tasks", body={
+            "title": f"Follow up: {name}",
+            "body": f"No update for {idle} days. Created by GHL Agency Assistant.",
+            "dueDate": due,
+            "completed": False,
+        })
+        log_action("create_task", {"contact_id": o["contact"]["id"], "name": name, "task_id": task.get("task", {}).get("id")})
+        done.append(name)
+    return f"Created {len(done)} follow-up tasks due tomorrow:\n- " + "\n- ".join(done)
+
+
+@mcp.tool()
+def add_note(contact: str, note: str, confirm: bool = False) -> str:
+    """Add a note to one contact, found by name, email or phone.
+    First call with confirm=false to get a preview. Only call with confirm=true after the user approves the preview."""
+    matches = ghl("/contacts/", locationId=LOCATION_ID, query=contact, limit=5).get("contacts", [])
+    if len(matches) != 1:
+        found = ", ".join(m.get("contactName") or m.get("email") or m.get("phone") or m["id"] for m in matches)
+        return f"Found {len(matches)} contacts for '{contact}'{': ' + found if found else ''}. Ask the user for a more exact name, email or phone."
+    c = matches[0]
+    name = c.get("contactName") or c.get("email") or c.get("phone")
+    if not confirm:
+        return f"PREVIEW ONLY, nothing saved. This would add this note to {name}:\n\"{note}\"\nAsk the user to approve, then call again with confirm=true."
+    if READ_ONLY:
+        return "READ_ONLY mode is on, so the note was not added. Set READ_ONLY=false in .env to allow changes."
+    result = ghl(f"/contacts/{c['id']}/notes", body={"body": note})
+    log_action("add_note", {"contact_id": c["id"], "name": name, "note_id": result.get("note", {}).get("id")})
+    return f"Note added to {name}."
 
 
 if __name__ == "__main__":
