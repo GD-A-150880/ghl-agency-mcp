@@ -5,6 +5,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse
+
 import httpx
 from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
@@ -237,5 +240,68 @@ def add_note(contact: str, note: str, confirm: bool = False) -> str:
     return f"Note added to {name}."
 
 
+TOOLS = [
+    ("stale_leads", "Open deals with no update in X days"),
+    ("pipeline_summary", "Deals and dollar value in every stage"),
+    ("speed_to_lead", "How fast new leads get a first reply"),
+    ("todays_appointments", "Today's bookings across all calendars"),
+    ("create_follow_up_tasks", "Follow-up tasks for stale leads, with preview"),
+    ("add_note", "Add a note to a contact, with preview"),
+    ("check_ghl_connection", "Confirms the GoHighLevel connection"),
+    ("ping", "Confirms the server is running"),
+]
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>GHL Agency Assistant</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0}
+main{max-width:860px;margin:0 auto;padding:56px 24px}
+.badge{display:inline-block;padding:6px 12px;border-radius:99px;font-size:13px;font-weight:600;margin-right:8px}
+.on{background:#14532d;color:#86efac}.mode{background:#1e293b;color:#cbd5e1}
+h1{font-size:40px;margin:20px 0 8px}p.lead{font-size:18px;color:#94a3b8;line-height:1.6}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;margin:32px 0}
+.card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:16px}
+.card b{font-family:ui-monospace,monospace;color:#7dd3fc;font-size:14px}.card div{margin-top:6px;color:#cbd5e1;font-size:14px}
+.ask{background:#1e293b;border-left:4px solid #38bdf8;border-radius:8px;padding:14px 18px;color:#cbd5e1;margin:8px 0}
+footer{margin-top:48px;color:#64748b;font-size:14px}a{color:#7dd3fc}
+</style></head><body><main>
+<span class="badge on">&#9679; Server online</span><span class="badge mode">{mode}</span>
+<h1>GHL Agency Assistant</h1>
+<p class="lead">An MCP server that lets Claude answer GoHighLevel agency questions in plain English:
+cold leads, pipeline value, speed to lead and today's appointments.</p>
+<h3>Ask Claude things like</h3>
+<div class="ask">"Which leads have gone cold this week?"</div>
+<div class="ask">"How much is in my pipeline, stage by stage?"</div>
+<div class="ask">"How fast are we replying to new leads?"</div>
+<h3>Tools</h3><div class="grid">{tools}</div>
+<footer>Built by Muhammad Hisham Akram &middot;
+<a href="https://github.com/GD-A-150880/ghl-agency-mcp">GitHub</a> &middot;
+<a href="https://www.linkedin.com/in/muhammad-hisham-akram-a33071188/">LinkedIn</a></footer>
+</main></body></html>"""
+
+
+@mcp.custom_route("/", methods=["GET"])
+async def home(request: Request) -> HTMLResponse:
+    tools = "".join(f"<div class='card'><b>{name}</b><div>{desc}</div></div>" for name, desc in TOOLS)
+    mode = "Read-only mode" if READ_ONLY else "Read and write mode"
+    return HTMLResponse(PAGE.replace("{tools}", tools).replace("{mode}", mode))
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
 if __name__ == "__main__":
-    mcp.run()
+    if os.environ.get("PORT"):
+        # Online (Railway): HTTP mode. The secret in the path keeps strangers out.
+        # ponytail: secret-in-URL auth; switch to OAuth before giving this to paying clients
+        mcp.run(
+            "streamable-http",
+            host="0.0.0.0",
+            port=int(os.environ["PORT"]),
+            streamable_http_path=f"/mcp/{os.environ['MCP_SECRET']}",
+            stateless_http=True,
+        )
+    else:
+        mcp.run()  # Local: stdio for Claude Desktop, Claude Code and the Inspector
