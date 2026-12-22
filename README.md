@@ -1,117 +1,71 @@
-# GHL Agency Assistant (MCP Server for GoHighLevel)
+# Retell AI Integration for monday.com
 
-[![CI](https://github.com/GD-A-150880/ghl-agency-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/GD-A-150880/ghl-agency-mcp/actions/workflows/ci.yml)
+A free monday.com Marketplace app that connects **Retell AI voice agents** to monday.com boards, built by Codex Solutions International as a development vendor for Retell AI. When something changes on a board, an AI agent calls the person on that item, and the call results are sent back to monday.com automatically.
 
-An MCP server that lets Claude (or any MCP client) answer the questions a GoHighLevel agency asks every day, in plain English:
+[Project page](https://codexsolutionsint.com/retell-ai-integration) · [Demo video](https://www.youtube.com/watch?v=9P1XlRABj88)
 
-- "Which leads have gone cold this week?"
-- "How much is in my pipeline, stage by stage?"
-- "How fast are we replying to new leads?"
-- "What appointments do we have today?"
-- "Create follow-up tasks for every stale lead."
+## What it does
 
-It talks to the GoHighLevel API v2 with a Private Integration token. Write actions always show a preview first and only run after you approve.
+- **Outbound AI calls from monday.com:** a board automation (for example, "when status changes to *Call now*") starts a call from a Retell AI agent to the phone number on that item.
+- **Pick the agent and number in monday.com:** the automation recipe shows dropdowns with the user's own Retell agents and phone numbers.
+- **Call results back on the board:** when the call ends, the call details (transcript, status, duration, direction, disconnection reason) are sent back to monday.com to trigger the next step or update the item.
+- **Inbound and outbound events:** Retell webhooks for call events are handled and forwarded to the right monday.com integration.
 
-## Tools
+## How it works
 
-| Tool | Type | What it does |
-|---|---|---|
-| `ping` | check | Confirms the server is running |
-| `check_ghl_connection` | check | Confirms the token and location ID work and shows the contact count |
-| `stale_leads` | read | Open opportunities with no update in X days (default 7), oldest first, with stage, value and phone |
-| `pipeline_summary` | read | Number of open deals and total value in each pipeline stage |
-| `speed_to_lead` | read | For contacts added in the last X days: minutes until the first outbound reply, the median, and who has had no reply |
-| `todays_appointments` | read | Today's appointments across all calendars, in the business timezone |
-| `create_follow_up_tasks` | write | Adds a "Follow up" task due tomorrow to every stale lead (max 25 per run) |
-| `add_note` | write | Adds a note to one contact, found by name, email or phone |
+```
+monday.com board automation
+        │  (status change)
+        ▼
+Express API on monday code ──► Retell AI API ──► AI voice call
+        ▲                                          │
+        │        call_ended webhook                │
+        └──────────────────────────────────────────┘
+        ▼
+monday.com: transcript and call details back on the item
+```
 
-## Safety
+1. The user connects their Retell account. Their **Retell API key is encrypted (AES-256-GCM)** and stored securely.
+2. monday.com calls the app's endpoints to load agents and phone numbers, and to run the "make a call" action.
+3. The app creates the phone call through the Retell API.
+4. When Retell sends the `call_ended` webhook, the app matches it to the right integration and forwards the call data to monday.com.
+5. Background work runs through monday code's **queue**, so board automations stay fast and reliable.
 
-This server can change a live CRM, so writes are guarded:
+## Tech stack
 
-1. **Preview first.** Write tools return a preview by default. Nothing changes until the tool is called again with `confirm=true`, after the user approves.
-2. **READ_ONLY mode.** Set `READ_ONLY=true` in `.env` and every write is blocked.
-3. **Audit log.** Every change is written to `actions.log` (time, action, contact, created ID).
-4. **Limits.** At most 25 tasks per run. `add_note` refuses to act if the search matches more than one contact.
+| Area | Tools |
+|---|---|
+| Runtime | Node.js, Express |
+| monday.com | monday Apps SDK, monday code (hosting, secrets, queue), OAuth, integration recipes |
+| Voice AI | Retell AI SDK and webhooks |
+| Database | MongoDB (Mongoose) for integrations, credentials and webhook logs |
+| Security | AES-256-GCM encryption for API keys, request authorisation with the app's signing secret, input sanitisation |
 
-## Setup
+## Project structure
 
-### 1. GoHighLevel Private Integration
+```
+src/
+├── routes/          API endpoints (monday.com actions, Retell webhooks, OAuth, credentials)
+├── controllers/     Request handling for each route
+├── retell-service.js        Retell API calls (create calls, list agents and numbers)
+├── monday-api-service.js    monday.com GraphQL API calls
+├── queue-service.js         Background jobs on monday code
+├── secureStorage/   Store, read and delete encrypted Retell keys
+├── models/          MongoDB models
+└── utils/           Encryption, sanitising, webhook forwarding, item updates
+```
 
-In your sub-account: **Settings → Private Integrations → Create new integration**. Give it these scopes:
+## Running it
 
-`contacts.readonly`, `contacts.write`, `opportunities.readonly`, `calendars.readonly`, `calendars/events.readonly`, `conversations.readonly`, `conversations/message.readonly`
-
-Copy the token. Your location ID is in **Settings → Business Profile**.
-
-### 2. Install
+The app is deployed on **monday code**. Secrets (`MONGO_URI`, `MONDAY_SIGNING_SECRET`, `ENCRYPTION_SECRET`) are stored in monday code's secrets manager, never in the code.
 
 ```bash
-git clone https://github.com/GD-A-150880/ghl-agency-mcp.git
-cd ghl-agency-mcp
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # Mac/Linux
-pip install -r requirements.txt
+npm install
+npm run dev      # local server with a tunnel for testing
+npm run deploy   # deploy to monday code
 ```
-
-Copy `.env.example` to `.env` and fill in your values:
-
-```
-GHL_TOKEN=your-private-integration-token
-GHL_LOCATION_ID=your-location-id
-GHL_TIMEZONE=America/Chicago
-READ_ONLY=false
-```
-
-Never commit `.env`. It is already in `.gitignore`.
-
-### 3. Connect a client
-
-**MCP Inspector (quickest test):**
-
-```bash
-npx @modelcontextprotocol/inspector@latest venv/Scripts/python.exe -u server.py
-```
-
-**Claude Code:**
-
-```bash
-claude mcp add ghl-agency-assistant -- C:\path\to\ghl-agency-mcp\venv\Scripts\python.exe C:\path\to\ghl-agency-mcp\server.py
-```
-
-**Claude Desktop** (`claude_desktop_config.json`):
-
-```json
-{
-  "mcpServers": {
-    "ghl-agency-assistant": {
-      "command": "C:\\path\\to\\ghl-agency-mcp\\venv\\Scripts\\python.exe",
-      "args": ["C:\\path\\to\\ghl-agency-mcp\\server.py"]
-    }
-  }
-}
-```
-
-## Tests
-
-The tests replace the GHL API with fake data, so they never touch a real account. GitHub Actions runs them on every push.
-
-```bash
-pytest -v
-```
-
-They check stale-lead detection, pipeline totals, that preview mode writes nothing, and that READ_ONLY mode blocks writes.
-
-## How it differs from HighLevel's official MCP server
-
-HighLevel's official MCP server gives an AI general access to the API: it searches operations and calls them. This project is narrower on purpose. Each tool answers one agency question with a ready-made, readable answer, and writes go through preview, confirmation, READ_ONLY mode and an audit log.
-
-## Built with
-
-Python, the official MCP Python SDK, httpx, GoHighLevel API v2, pytest, GitHub Actions.
 
 ## Author
 
-Muhammad Hisham Akram, HighLevel Certified Admin and Make.com Level 5 certified automation developer.
+Developed by **Muhammad Hisham Akram** and the Codex Solutions International team, for Retell AI.
 [LinkedIn](https://www.linkedin.com/in/muhammad-hisham-akram-a33071188/) · [YouTube](https://www.youtube.com/@MuhammadHishamAkram)
